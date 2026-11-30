@@ -39,6 +39,10 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   /// @dev Gas kept back from a best-effort gauge withdraw, so the emergencyWithdraw fallback can still run when the
   /// withdraw burns all the gas it was given
   uint256 internal constant GAUGE_FALLBACK_GAS = 200_000;
+  /// @dev Gas emergencyExit must have left when it calls emergencyWithdraw, which uses under 100,000: a constant, unlike
+  /// the hard work's floor, so Aero's settings can never block it. With less, emergencyWithdraw could run out of gas
+  /// (the exit would then pause but keep the stake), or what the call leaves could not finish the exit
+  uint256 internal constant EMERGENCY_EXIT_GAS = 300_000;
 
   // additional storage slots (on top of BaseUpgradeableStrategy ones) are defined here
   bytes32 internal constant _STAKE_SPACING_SLOT = 0xdb0c127b40d22d3cc92da10472a99818c8393b96aea0d59174d5e551aad38274;
@@ -60,6 +64,30 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   event KeepUnstakedChanged(bool keepUnstaked);
   event UnstakedFromGauge(uint256 amount);
   event RewardTokenRemoved(address token);
+
+  /// @dev Same check as onlyGovernance, kept in a function: a modifier's code is copied into every function that uses
+  /// it, and that external call to Storage, copied into each governance function, cost about 120 bytes of code apiece
+  modifier onlyGov() {
+    _onlyGovernance();
+    _;
+  }
+
+  function _onlyGovernance() internal view {
+    require(Storage(_storage()).isGovernance(msg.sender), "Not governance");
+  }
+
+  /// @dev Same check as restricted (the vault, the controller or governance), kept in a function like onlyGov
+  modifier restrictedCall() {
+    _restricted();
+    _;
+  }
+
+  function _restricted() internal view {
+    require(
+      msg.sender == vault() || msg.sender == controller() || msg.sender == governance(),
+      "The sender has to be the controller, governance, or vault"
+    );
+  }
 
   constructor() BaseUpgradeableStrategy() {
     assert(_STAKE_SPACING_SLOT == bytes32(uint256(keccak256("eip1967.strategyStorage.stakeSpacing")) - 1));
@@ -86,7 +114,7 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   ) public initializer {
     BaseUpgradeableStrategy.initialize(_storage, _underlying, _vault, _gauge, _rewardToken, harvestMSIG);
     require(IAeroV2Pool(_underlying).POOL_TYPE() == _poolType(), "Pool type mismatch");
-    require(IAeroV2Gauge(_gauge).stakingToken() == _underlying, "Underlying mismatch");
+    _requireGaugeOf(_gauge, _underlying);
     setUint256(_STAKE_SPACING_SLOT, DEFAULT_STAKE_SPACING);
     setUint256(_MIN_STAKE_INTERVAL_SLOT, DEFAULT_MIN_STAKE_INTERVAL);
   }
@@ -101,14 +129,14 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
    * either is on, every hard work the vault runs reverts: user deposits (investOnDeposit), every user withdrawal
    * (compoundOnWithdraw) and the keeper's hard work. Governance can still call this directly.
    */
-  function doHardWork() external restricted {
+  function doHardWork() external restrictedCall {
     // User deposits/withdrawals must never reach the gauge: each deposit would restart the penalty window. A vault that
     // runs hard work for users fails loudly: the keeper's hard work comes through the vault too, so skipping would
     // silently stop all compounding
     require(msg.sender != vault() || !_vaultRunsHardWorkForUsers(), "investOnDeposit or compoundOnWithdraw is on");
     require(!pausedInvesting(), "Action blocked as the strategy is in emergency state");
 
-    try IAeroV2Pool(underlying()).claimFees(address(this)) {} catch {}
+    _tryClaimFees();
     bool claimed = _claimRewards();
     try this.liquidateRewards() {} catch (bytes memory reason) {
       _revertOnGasFailure(reason);
@@ -131,12 +159,12 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
    * @return claimed True when everything unclaimed was paid out, so a deposit can follow safely.
    */
   function _claimRewards() internal returns (bool claimed) {
-    IAeroV2Gauge gauge = IAeroV2Gauge(rewardPool());
-    if (gauge.isPenaltyActive(address(this))) {
-      emit ClaimSkipped(gauge.depositBlock(address(this)) + _penaltyConfig(address(gauge)).minStakeBlocks);
+    address gauge = rewardPool();
+    if (_isPenaltyActive(gauge)) {
+      emit ClaimSkipped(_depositBlock(gauge) + _penaltyConfig(_gaugeFactory(gauge), gauge).minStakeBlocks);
       return false;
     }
-    try gauge.claimEmissions(address(this), address(this)) {
+    try IAeroV2Gauge(gauge).claimEmissions(address(this), address(this)) {
       return true;
     } catch (bytes memory reason) {
       _revertOnGasFailure(reason);
@@ -154,30 +182,28 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   function _stakeIdle(bool claimed) internal {
     address underlying_ = underlying();
     address gauge = rewardPool();
-    IAeroV2GaugeFactory factory = IAeroV2GaugeFactory(IAeroV2Gauge(gauge).gaugeFactory());
+    IAeroV2GaugeFactory factory = _gaugeFactory(gauge);
     if (keepUnstaked() || factory.emissionCap(gauge) == 0) {
       uint256 staked = _rewardPoolBalance();
       if (staked > 0 && claimed && _withdrawFromGauge(staked, true)) {
         emit UnstakedFromGauge(staked);
       }
-      uint256 unstaked = IERC20(underlying_).balanceOf(address(this));
+      uint256 unstaked = _balanceOf(underlying_);
       if (unstaked > 0) {
         emit StakeSkipped(unstaked);
       }
       return;
     }
-    uint256 idle = IERC20(underlying_).balanceOf(address(this));
+    uint256 idle = _balanceOf(underlying_);
     if (idle == 0) {
       return;
     }
-    IAeroV2GaugeFactory.PenaltyConfig memory config = factory.effectivePenaltyConfig(gauge);
-    bool windowEnforced = config.minStakeBlocks > 0 && config.penaltyRate > 0;
-    if ((windowEnforced && !claimed) || block.number < _nextStakeBlock(gauge, config)) {
+    IAeroV2GaugeFactory.PenaltyConfig memory config = _penaltyConfig(factory, gauge);
+    if ((_windowEnforced(config) && !claimed) || block.number < _nextStakeBlock(gauge, config)) {
       emit StakeSkipped(idle);
       return;
     }
-    IERC20(underlying_).safeApprove(gauge, 0);
-    IERC20(underlying_).safeApprove(gauge, idle);
+    _approve(underlying_, gauge, idle);
     try IAeroV2Gauge(gauge).deposit(idle) {
       setUint256(_LAST_STAKE_BLOCK_SLOT, block.number);
     } catch (bytes memory reason) {
@@ -196,7 +222,7 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
    */
   function _liquidateRewards() internal {
     address _rewardToken = rewardToken();
-    uint256 rewardHeld = IERC20(_rewardToken).balanceOf(address(this));
+    uint256 rewardHeld = _balanceOf(_rewardToken);
     uint256 feePaid = Math.min(feePaidReward(), rewardHeld);
     if (!sell()) {
       emit ProfitsNotCollected(sell(), false);
@@ -211,12 +237,11 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
       if (token == _rewardToken) {
         continue;
       }
-      uint256 balance = IERC20(token).balanceOf(address(this));
+      uint256 balance = _balanceOf(token);
       if (balance == 0) {
         continue;
       }
-      IERC20(token).safeApprove(_universalLiquidator, 0);
-      IERC20(token).safeApprove(_universalLiquidator, balance);
+      _approve(token, _universalLiquidator, balance);
       try IUniversalLiquidator(_universalLiquidator).swap(token, _rewardToken, balance, 1, address(this)) {} catch (bytes memory reason) {
         _revertOnGasFailure(reason);
         IERC20(token).safeApprove(_universalLiquidator, 0);
@@ -226,17 +251,17 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
 
     // Reward dust waits for a later claim: it is neither sold nor added to the pool before its fees are taken
     bool rewardSold = false;
-    uint256 rewardBalance = IERC20(_rewardToken).balanceOf(address(this)) - feePaid;
+    uint256 rewardBalance = _balanceOf(_rewardToken) - feePaid;
     if (rewardBalance >= MIN_REWARD) {
       _notifyProfitInRewardToken(_rewardToken, rewardBalance);
       // Split only what the fees left of rewardBalance: feePaid is the reward-token share that earlier splits kept
-      uint256 remainingRewardBalance = IERC20(_rewardToken).balanceOf(address(this)) - feePaid;
+      uint256 remainingRewardBalance = _balanceOf(_rewardToken) - feePaid;
       if (remainingRewardBalance >= MIN_REWARD) {
         _swapRewardIntoPoolTokens(_rewardToken, remainingRewardBalance, _universalLiquidator);
         rewardSold = true;
       }
     }
-    _tryCompoundPoolTokens(_rewardToken, rewardSold ? 0 : IERC20(_rewardToken).balanceOf(address(this)) - feePaid);
+    _tryCompoundPoolTokens(_rewardToken, rewardSold ? 0 : _balanceOf(_rewardToken) - feePaid);
   }
 
   /**
@@ -254,7 +279,7 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
     try this.compoundPoolTokens(_rewardToken, reserved) {} catch (bytes memory reason) {
       _revertOnGasFailure(reason);
       emit CompoundFailed(reason);
-      feePaid = IERC20(_rewardToken).balanceOf(address(this)) - reserved;
+      feePaid = _balanceOf(_rewardToken) - reserved;
     }
     setUint256(_FEE_PAID_REWARD_SLOT, feePaid);
   }
@@ -262,10 +287,9 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   /// @dev Splits `_amount` of the reward token by the pool's value shares and swaps it into the pool's tokens
   function _swapRewardIntoPoolTokens(address _rewardToken, uint256 _amount, address _universalLiquidator) internal {
     IAeroV2Pool pool = IAeroV2Pool(underlying());
-    address token0 = pool.token0();
-    address token1 = pool.token1();
+    (address token0, address token1) = _poolTokens(pool);
 
-    (uint256 reserve0, uint256 reserve1,) = pool.getReserves();
+    (uint256 reserve0, uint256 reserve1) = _reserves(pool);
     if (reserve0 == 0 || reserve1 == 0) {
       return;
     }
@@ -274,13 +298,16 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
     uint256 toToken1 = _amount - toToken0;
 
     uint256 toSwap = (token0 == _rewardToken ? 0 : toToken0) + (token1 == _rewardToken ? 0 : toToken1);
-    IERC20(_rewardToken).safeApprove(_universalLiquidator, 0);
-    IERC20(_rewardToken).safeApprove(_universalLiquidator, toSwap);
-    if (token0 != _rewardToken && toToken0 > 0) {
-      IUniversalLiquidator(_universalLiquidator).swap(_rewardToken, token0, toToken0, 1, address(this));
-    }
-    if (token1 != _rewardToken && toToken1 > 0) {
-      IUniversalLiquidator(_universalLiquidator).swap(_rewardToken, token1, toToken1, 1, address(this));
+    _approve(_rewardToken, _universalLiquidator, toSwap);
+    _sellReward(_universalLiquidator, _rewardToken, token0, toToken0);
+    _sellReward(_universalLiquidator, _rewardToken, token1, toToken1);
+  }
+
+  /// @dev Sells `amount` of the reward token for the pool token `token` through the liquidator, unless `token` is the
+  /// reward token itself or there is nothing to sell
+  function _sellReward(address _universalLiquidator, address _rewardToken, address token, uint256 amount) internal {
+    if (token != _rewardToken && amount > 0) {
+      IUniversalLiquidator(_universalLiquidator).swap(_rewardToken, token, amount, 1, address(this));
     }
   }
 
@@ -293,14 +320,13 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
    */
   function _compoundPoolTokens(address _rewardToken, uint256 reserved) internal {
     IAeroV2Pool pool = IAeroV2Pool(underlying());
-    address token0 = pool.token0();
-    address token1 = pool.token1();
+    (address token0, address token1) = _poolTokens(pool);
     uint256 amount0 = _poolTokenBalance(token0, _rewardToken, reserved);
     uint256 amount1 = _poolTokenBalance(token1, _rewardToken, reserved);
     if (amount0 == 0 && amount1 == 0) {
       return;
     }
-    (uint256 reserve0, uint256 reserve1,) = pool.getReserves();
+    (uint256 reserve0, uint256 reserve1) = _reserves(pool);
     if (reserve0 == 0 || reserve1 == 0) {
       return;
     }
@@ -313,7 +339,7 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
       _swapInPool(pool, token0, token0, (amount0 - amount1 * reserve0 / reserve1) * reserve1 / (reserve1 + value0));
     }
 
-    (reserve0, reserve1,) = pool.getReserves();
+    (reserve0, reserve1) = _reserves(pool);
     amount0 = _poolTokenBalance(token0, _rewardToken, reserved);
     amount1 = _poolTokenBalance(token1, _rewardToken, reserved);
     amount1Optimal = amount0 * reserve1 / reserve0;
@@ -331,9 +357,23 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
     pool.mint(address(this));
   }
 
+  /// @dev Sets `spender`'s allowance of `token` to `amount`, through 0 as safeApprove requires
+  function _approve(address token, address spender, uint256 amount) internal {
+    IERC20(token).safeApprove(spender, 0);
+    IERC20(token).safeApprove(spender, amount);
+  }
+
   function _poolTokenBalance(address token, address _rewardToken, uint256 reserved) internal view returns (uint256) {
-    uint256 balance = IERC20(token).balanceOf(address(this));
+    uint256 balance = _balanceOf(token);
     return token == _rewardToken ? balance - reserved : balance;
+  }
+
+  function _poolTokens(IAeroV2Pool pool) internal view returns (address token0, address token1) {
+    return (pool.token0(), pool.token1());
+  }
+
+  function _reserves(IAeroV2Pool pool) internal view returns (uint256 reserve0, uint256 reserve1) {
+    (reserve0, reserve1,) = pool.getReserves();
   }
 
   /// @dev `reserveIn` of `tokenIn` valued in the other pool token at the pool's own marginal price, net of the swap fee
@@ -370,16 +410,13 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
       return;
     }
     IERC20(tokenIn).safeTransfer(address(pool), amountIn);
-    if (tokenIn == token0) {
-      pool.swap(0, amountOut, address(this), "");
-    } else {
-      pool.swap(amountOut, 0, address(this), "");
-    }
+    bool sellsToken0 = tokenIn == token0;
+    pool.swap(sellsToken0 ? 0 : amountOut, sellsToken0 ? amountOut : 0, address(this), "");
   }
 
-  function withdrawToVault(uint256 _amount) public restricted {
+  function withdrawToVault(uint256 _amount) public restrictedCall {
     address underlying_ = underlying();
-    uint256 idle = IERC20(underlying_).balanceOf(address(this));
+    uint256 idle = _balanceOf(underlying_);
     if (_amount > idle) {
       _withdrawFromGauge(Math.min(_rewardPoolBalance(), _amount - idle), false);
     }
@@ -389,38 +426,57 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   /**
    * @notice Unstakes everything and sends all underlying to the vault. Used by vault.withdrawAll, rebalance,
    * setStrategy (migration) and the last-share withdrawal, so nothing after the unstake can block it. If the gauge's
-   * withdraw fails, governance's emergencyExit can take the stake out first; a gauge whose views revert blocks both
-   * (see setKeepUnstaked).
+   * withdraw fails, governance's emergencyExit can take the stake out first once Aero has enabled emergencyWithdraw; a
+   * gauge whose views revert blocks this, and leaves emergencyExit only its pause (see setKeepUnstaked).
    */
-  function withdrawAllToVault() public restricted {
+  function withdrawAllToVault() public restrictedCall {
     address gauge = rewardPool();
     _withdrawFromGauge(_rewardPoolBalance(), false);
     // Nothing is staked any more, so there is no penalty window: this only collects emissions deferred by a failed mint
-    try IAeroV2Gauge(gauge).claimEmissions(address(this), address(this)) {} catch {}
-    try IAeroV2Pool(underlying()).claimFees(address(this)) {} catch {}
+    _tryClaimEmissions(gauge);
+    _tryClaimFees();
     try this.liquidateRewards() {} catch (bytes memory reason) {
       emit LiquidationFailed(reason);
     }
     address underlying_ = underlying();
-    IERC20(underlying_).safeTransfer(vault(), IERC20(underlying_).balanceOf(address(this)));
+    IERC20(underlying_).safeTransfer(vault(), _balanceOf(underlying_));
   }
 
   /**
-   * @notice Pauses investing and unstakes everything. Of the exit functions, the only one that falls back to Aero's
-   * emergencyWithdraw (forfeiting unclaimed AERO) when the gauge's withdraw fails and Aero has enabled it; a failed
-   * exit (GaugeExitFailed) does not undo the pause. The hard work's own exit right after a claim, from a gauge Aero
-   * switched off or while keepUnstaked is on, falls back too, with nothing left to forfeit.
+   * @notice Pauses investing, then takes the whole stake straight out through Aero's emergencyWithdraw, which runs no
+   * claim, no penalty and no gas check of Aero's: it forfeits what the stake earned since its last checkpoint (AERO the
+   * gauge already recorded for it, snapshotted at a deposit or deferred, stays claimable). Nothing in the exit can undo
+   * the pause: a gauge failure (Aero has not enabled emergencyWithdraw, or a broken gauge) is only reported
+   * (GaugeExitFailed) and leaves the stake in the gauge, for another emergencyExit or for withdrawAllToVault, which uses
+   * the gauge's normal withdraw. Only a transaction sent with too little gas fails as a whole: with a stake to take out,
+   * it needs EMERGENCY_EXIT_GAS left at the gauge call, so a gas estimate always covers the exit itself.
    */
-  function emergencyExit() public onlyGovernance {
+  function emergencyExit() public onlyGov {
     _setPausedInvesting(true);
-    _withdrawFromGauge(_rewardPoolBalance(), true);
+    address gauge = rewardPool();
+    // A low-level call, so that not even a gauge answering with malformed data can revert the pause: try/catch does not
+    // catch a failure to decode what a call returned. 32 bytes back also prove the gauge has code for the call below
+    (bool ok, bytes memory data) = gauge.staticcall(abi.encodeCall(IERC20.balanceOf, (address(this))));
+    if (!ok || data.length < 32) {
+      emit GaugeExitFailed(data);
+    } else {
+      uint256 staked = abi.decode(data, (uint256));
+      if (staked > 0) {
+        require(gasleft() >= EMERGENCY_EXIT_GAS, "Not enough gas for the gauge");
+        try IAeroV2Gauge(gauge).emergencyWithdraw(staked) {
+          setUint256(_LAST_STAKE_BLOCK_SLOT, 0); // nothing staked any more, so the next stake need not wait
+        } catch (bytes memory reason) {
+          emit GaugeExitFailed(reason);
+        }
+      }
+    }
     emit ToggledEmergencyState(true);
   }
 
   /**
    * @notice Resumes investing after an emergency exit.
    */
-  function continueInvesting() public onlyGovernance {
+  function continueInvesting() public onlyGov {
     _setPausedInvesting(false);
     emit ToggledEmergencyState(false);
   }
@@ -428,9 +484,10 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   /**
    * @dev Unstakes `amount` from the gauge. No penalty-window check on purpose (exits must always work).
    * @param bestEffort False for user withdrawals, withdrawAll and gauge migration: any gauge failure reverts, so none
-   * of them can leave a stake behind or be steered into emergencyWithdraw by its gas limit. True for governance's
-   * emergencyExit and for the hard work leaving the gauge right after a claim, when Aero has switched it off or
-   * governance keeps the LP unstaked (keepUnstaked): see _tryExitGauge.
+   * of them can leave a stake behind or be steered into emergencyWithdraw by its gas limit. True for the hard work
+   * leaving the gauge right after a claim, when Aero has switched it off or governance keeps the LP unstaked
+   * (keepUnstaked): see _tryExitGauge. Governance's emergencyExit does not come through here: it goes straight to
+   * emergencyWithdraw.
    * @return exited False when a best-effort exit failed (GaugeExitFailed was emitted)
    */
   function _withdrawFromGauge(uint256 amount, bool bestEffort) internal returns (bool exited) {
@@ -444,7 +501,7 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
       gauge.withdraw(amount);
       exited = true;
     }
-    if (exited && gauge.balanceOf(address(this)) == 0) {
+    if (exited && _balanceOf(address(gauge)) == 0) {
       setUint256(_LAST_STAKE_BLOCK_SLOT, 0); // nothing staked any more, so the next stake need not wait
     }
   }
@@ -457,7 +514,7 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
    * @return False, after emitting GaugeExitFailed, when both fail
    */
   function _tryExitGauge(IAeroV2Gauge gauge, uint256 amount) internal returns (bool) {
-    IAeroV2GaugeFactory factory = IAeroV2GaugeFactory(gauge.gaugeFactory());
+    IAeroV2GaugeFactory factory = _gaugeFactory(address(gauge));
     require(
       gasleft() >= uint256(factory.gaugeTapeGasLimit()) + GAUGE_EXIT_GAS + GAUGE_FALLBACK_GAS,
       "Not enough gas for the gauge"
@@ -496,7 +553,7 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
    * @notice Returns the total underlying managed by the strategy (staked + idle).
    */
   function investedUnderlyingBalance() external view returns (uint256) {
-    return _rewardPoolBalance() + IERC20(underlying()).balanceOf(address(this));
+    return _rewardPoolBalance() + _balanceOf(underlying());
   }
 
   /**
@@ -511,13 +568,13 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
     view
     returns (uint256 minStakeBlocks, uint256 penaltyRate, uint256 windowEndBlock, bool inWindow)
   {
-    IAeroV2Gauge gauge = IAeroV2Gauge(rewardPool());
-    IAeroV2GaugeFactory.PenaltyConfig memory config = _penaltyConfig(address(gauge));
-    uint256 lastDepositBlock = gauge.depositBlock(address(this));
+    address gauge = rewardPool();
+    IAeroV2GaugeFactory.PenaltyConfig memory config = _penaltyConfig(_gaugeFactory(gauge), gauge);
+    uint256 lastDepositBlock = _depositBlock(gauge);
     minStakeBlocks = config.minStakeBlocks;
     penaltyRate = config.penaltyRate;
     windowEndBlock = lastDepositBlock == 0 ? 0 : lastDepositBlock + config.minStakeBlocks;
-    inWindow = gauge.isPenaltyActive(address(this));
+    inWindow = _isPenaltyActive(gauge);
   }
 
   /**
@@ -571,18 +628,59 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
       return 0;
     }
     next = lastStake + minStakeInterval();
-    if (config.minStakeBlocks > 0 && config.penaltyRate > 0) {
+    if (_windowEnforced(config)) {
       uint256 windowSpacing = Math.max(1, stakeSpacing()) * config.minStakeBlocks;
-      next = Math.max(next, IAeroV2Gauge(gauge).depositBlock(address(this)) + windowSpacing);
+      next = Math.max(next, _depositBlock(gauge) + windowSpacing);
     }
   }
 
-  function _rewardPoolBalance() internal view returns (uint256) {
-    return IAeroV2Gauge(rewardPool()).balanceOf(address(this));
+  /// @dev True while Aero enforces a penalty window: one of some length, at a penalty above 0
+  function _windowEnforced(IAeroV2GaugeFactory.PenaltyConfig memory config) internal pure returns (bool) {
+    return config.minStakeBlocks > 0 && config.penaltyRate > 0;
   }
 
-  function _penaltyConfig(address gauge) internal view returns (IAeroV2GaugeFactory.PenaltyConfig memory) {
-    return IAeroV2GaugeFactory(IAeroV2Gauge(gauge).gaugeFactory()).effectivePenaltyConfig(gauge);
+  function _rewardPoolBalance() internal view returns (uint256) {
+    return _balanceOf(rewardPool());
+  }
+
+  /// @dev This strategy's balance of `token`; also its stake for a gauge, whose balanceOf has the same ABI
+  function _balanceOf(address token) internal view returns (uint256) {
+    return IERC20(token).balanceOf(address(this));
+  }
+
+  function _gaugeFactory(address gauge) internal view returns (IAeroV2GaugeFactory) {
+    return IAeroV2GaugeFactory(IAeroV2Gauge(gauge).gaugeFactory());
+  }
+
+  function _penaltyConfig(IAeroV2GaugeFactory factory, address gauge)
+    internal
+    view
+    returns (IAeroV2GaugeFactory.PenaltyConfig memory)
+  {
+    return factory.effectivePenaltyConfig(gauge);
+  }
+
+  function _depositBlock(address gauge) internal view returns (uint256) {
+    return IAeroV2Gauge(gauge).depositBlock(address(this));
+  }
+
+  function _isPenaltyActive(address gauge) internal view returns (bool) {
+    return IAeroV2Gauge(gauge).isPenaltyActive(address(this));
+  }
+
+  /// @dev Reverts unless `gauge` stakes `underlying_`
+  function _requireGaugeOf(address gauge, address underlying_) internal view {
+    require(IAeroV2Gauge(gauge).stakingToken() == underlying_, "Underlying mismatch");
+  }
+
+  /// @dev Collects what `gauge` owes the strategy, if anything: never blocks the caller
+  function _tryClaimEmissions(address gauge) internal {
+    try IAeroV2Gauge(gauge).claimEmissions(address(this), address(this)) {} catch {}
+  }
+
+  /// @dev Collects the pool fees earned by the strategy's unstaked LP: never blocks the caller
+  function _tryClaimFees() internal {
+    try IAeroV2Pool(underlying()).claimFees(address(this)) {} catch {}
   }
 
   /// @dev True when the vault runs doHardWork inside user deposits or withdrawals
@@ -601,7 +699,7 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
    * @dev Higher = less time inside a window (safer exits) but new LP waits longer to earn emissions.
    * MAX_STAKE_SPACING effectively stops re-staking until the window is removed.
    */
-  function setStakeSpacing(uint256 _stakeSpacing) external onlyGovernance {
+  function setStakeSpacing(uint256 _stakeSpacing) external onlyGov {
     require(_stakeSpacing >= 1 && _stakeSpacing <= MAX_STAKE_SPACING, "Invalid stake spacing");
     setUint256(_STAKE_SPACING_SLOT, _stakeSpacing);
     emit StakeSpacingChanged(_stakeSpacing);
@@ -614,7 +712,7 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
    * earn emissions. 0 lets every hard work stake while there is no window. Outsiders can still make the stake look
    * recent while there is no window, by staking for the strategy through gauge.depositFor; nothing here can stop that.
    */
-  function setMinStakeInterval(uint256 _minStakeInterval) external onlyGovernance {
+  function setMinStakeInterval(uint256 _minStakeInterval) external onlyGov {
     require(_minStakeInterval <= MAX_MIN_STAKE_INTERVAL, "Invalid stake interval");
     setUint256(_MIN_STAKE_INTERVAL_SLOT, _minStakeInterval);
     emit MinStakeIntervalChanged(_minStakeInterval);
@@ -626,13 +724,15 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
    * the next successful claim. Turning it off lets the next hard work stake everything again.
    * @dev If claims fail, in this order: switch this on (otherwise a hard work may stake everything again); wait until
    * penaltyWindow() shows no window, since a gauge withdraw inside one forfeits penaltyRate of the unclaimed AERO (all
-   * of it at Aero's default rate); then emergencyExit takes the stake out and continueInvesting resumes the hard
-   * works, which keep compounding pool fees. The strategy still reads the gauge (balanceOf, isPenaltyActive,
-   * gaugeFactory) whatever this is set to and staked or not, so a gauge whose views revert blocks the hard works,
-   * emergencyExit, setGauge, withdrawAllToVault (the vault's withdrawAll, rebalance and setStrategy) and the vault's
-   * share price (so user deposits and withdrawals too): only an upgrade of the strategy lifts that.
+   * of it at Aero's default rate); then the vault's rebalance takes the stake out through the gauge's normal withdraw
+   * (withdrawAllToVault), which defers the AERO a failed mint cannot pay to a later claim, and invests the LP again,
+   * which the hard works keep unstaked while compounding its pool fees. emergencyExit would forfeit that AERO instead
+   * (emergencyWithdraw). The strategy still reads the gauge (balanceOf, isPenaltyActive, gaugeFactory) whatever this is
+   * set to and staked or not, so a gauge whose views revert blocks the hard works, setGauge, withdrawAllToVault (the
+   * vault's withdrawAll, rebalance and setStrategy) and the vault's share price (so user deposits and withdrawals too),
+   * and leaves emergencyExit only its pause: only an upgrade of the strategy lifts that.
    */
-  function setKeepUnstaked(bool _keepUnstaked) external onlyGovernance {
+  function setKeepUnstaked(bool _keepUnstaked) external onlyGov {
     setBoolean(_KEEP_UNSTAKED_SLOT, _keepUnstaked);
     emit KeepUnstakedChanged(_keepUnstaked);
   }
@@ -655,7 +755,7 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   /**
    * @notice Adds a reward token that is sold into the main reward token on each hard work.
    */
-  function addRewardToken(address _token) external onlyGovernance {
+  function addRewardToken(address _token) external onlyGov {
     require(_token != underlying() && !isRewardToken(_token), "Invalid reward token");
     address[] memory current = rewardTokens();
     address[] memory updated = new address[](current.length + 1);
@@ -670,7 +770,7 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   /**
    * @notice Removes an extra reward token (e.g. one that can no longer be sold).
    */
-  function removeRewardToken(address _token) external onlyGovernance {
+  function removeRewardToken(address _token) external onlyGov {
     require(_token != rewardToken() && isRewardToken(_token), "Invalid reward token");
     address[] memory current = rewardTokens();
     address[] memory updated = new address[](current.length - 1);
@@ -687,14 +787,14 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   /**
    * @notice Moves the stake to a new gauge of the same pool. The next doHardWork stakes into it.
    * @dev Reverts if the old gauge's withdraw fails, so the stake is never left behind; emergencyExit can take it out
-   * first.
+   * first once Aero has enabled emergencyWithdraw.
    */
-  function setGauge(address _newGauge) external onlyGovernance {
-    require(IAeroV2Gauge(_newGauge).stakingToken() == underlying(), "Underlying mismatch");
+  function setGauge(address _newGauge) external onlyGov {
+    _requireGaugeOf(_newGauge, underlying());
     address oldGauge = rewardPool();
     _withdrawFromGauge(_rewardPoolBalance(), false);
     // Nothing is staked in the old gauge any more (no window): collect emissions deferred by a failed mint
-    try IAeroV2Gauge(oldGauge).claimEmissions(address(this), address(this)) {} catch {}
+    _tryClaimEmissions(oldGauge);
     _setRewardPool(_newGauge);
     emit GaugeChanged(oldGauge, _newGauge);
   }
@@ -702,14 +802,14 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   /**
    * @notice Enables or disables the selling of rewards for the strategy.
    */
-  function setSell(bool s) public onlyGovernance {
+  function setSell(bool s) public onlyGov {
     _setSell(s);
   }
 
   /**
    * @notice Finalizes the strategy upgrade.
    */
-  function finalizeUpgrade() external onlyGovernance {
+  function finalizeUpgrade() external onlyGov {
     _finalizeUpgrade();
   }
 }

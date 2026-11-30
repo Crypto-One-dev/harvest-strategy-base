@@ -106,13 +106,16 @@ const emptyRevertCode = "0x60006000fd";
 // every call hits INVALID: it burns all the gas it was given, and returns no revert data
 const invalidCode = "0xfe";
 const insufficientGasError = web3.eth.abi.encodeFunctionSignature("InsufficientGasForCall()"); // 0xe28a638c
+// V2Gauge.emergencyWithdraw's error while Aero has not enabled it on the gauge factory (as at the fork block)
+const emergencyWithdrawDisabledError = web3.eth.abi.encodeFunctionSignature("EmergencyWithdrawDisabled()"); // 0xaf3a2e82
 
 // code for a LeafVoter that lets the first settleGauge of a transaction through and fails every later one with
-// 0xdeadbeef. Every gauge claim, deposit and withdraw settles the gauge with the LeafVoter first (V2Gauge._advanceRewards),
+// 0xdeadbeef, or as the code `failure` does (it runs from the last JUMPDEST, at 0x97, the end of this code, so it moves
+// no offset). Every gauge claim, deposit and withdraw settles the gauge with the LeafVoter first (V2Gauge._advanceRewards),
 // so in a hard work the claim goes through and the gauge deposit or withdraw after it fails. Any other call, and the first
 // settleGauge, runs the LeafVoter's own code, copied to `copy`, through DELEGATECALL; a transient-storage flag remembers
 // the first settleGauge until the end of the transaction
-function laterSettleRevertsCode(copy) {
+function laterSettleRevertsCode(copy, failure = revertingCode) {
   let settleGauge = web3.eth.abi.encodeFunctionSignature("settleGauge(address)").slice(2);
   let flag = web3.utils.keccak256("harvest.test.settleGaugeCalls").slice(2);
   return "0x"
@@ -123,7 +126,21 @@ function laterSettleRevertsCode(copy) {
     + "5b" + "3d6000f3" // 0x43: ... else return it
     + "5b" + "7f" + flag + "5c" + "610097" + "57" // 0x48: settleGauge: a later one (flag set) jumps to 0x97
     + "6001" + "7f" + flag + "5d" + "610010" + "56" // the first one sets the flag and delegates (0x10)
-    + "5b" + "63deadbeef60e01b60005260046000fd"; // 0x97: revert with 0xdeadbeef
+    + "5b" + failure.slice(2); // 0x97: a later settleGauge fails (by default, reverts with 0xdeadbeef)
+}
+
+// code for a gauge whose withdraw hits INVALID, which burns all the gas the strategy gave it, so that only 1/64 of that
+// comes back to the strategy. Any other call runs the gauge's implementation `implementation` through DELEGATECALL, as the
+// gauge itself (an EIP-1167 clone of it) does, in the gauge's own storage
+function withdrawBurnsGasCode(implementation) {
+  let withdraw = web3.eth.abi.encodeFunctionSignature("withdraw(uint256)").slice(2);
+  return "0x"
+    + "600035" + "60e01c" + "63" + withdraw + "14" + "610048" + "57" // selector == withdraw: jump to 0x48
+    + "5b" + "36" + "6000" + "6000" + "37" // 0x10: calldatacopy(0, 0, calldatasize)
+    + "6000" + "6000" + "36" + "6000" + "73" + implementation.slice(2).toLowerCase() + "5a" + "f4" // delegatecall(gas, ...)
+    + "3d60006000" + "3e" + "610043" + "57" + "3d6000fd" // returndatacopy; revert with it on failure ...
+    + "5b" + "3d6000f3" // 0x43: ... else return it
+    + "5b" + "fe"; // 0x48: withdraw: INVALID
 }
 
 function mintRevertsCode(copy, failure = revertingCode) {
@@ -462,9 +479,9 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
     return await gaugeDepositFor.methods.depositFor(amount, strategy.address).send({ from: outsider, gas: 1000000 });
   }
 
-  // the gas a best-effort gauge exit (emergencyExit, and the hard work's exit from a gauge Aero switched off or while
-  // keepUnstaked is on) must have left when it starts: gaugeTapeGasLimit + 1,000,000 for the gauge withdraw, + 200,000
-  // kept back for the emergencyWithdraw fallback
+  // the gas the hard work's best-effort gauge exit (from a gauge Aero switched off or while keepUnstaked is on) must have
+  // left when it starts: gaugeTapeGasLimit + 1,000,000 for the gauge withdraw, + 200,000 kept back for the emergencyWithdraw
+  // fallback. emergencyExit has no such floor: it goes straight to emergencyWithdraw
   async function exitGasFloor() {
     return Number((await gaugeFactory.gaugeTapeGasLimit()).toString()) + 1200000;
   }
@@ -503,12 +520,25 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
     }
   }
 
+  // runs `fn` while the gauge's withdraw burns all the gas it gets and every other call works (withdrawBurnsGasCode); the
+  // gauge's own code comes back afterwards
+  async function withGaugeWithdrawBurningGas(fn) {
+    let gaugeCode = await web3.eth.getCode(gaugeAddress);
+    assert.equal(gaugeCode.slice(0, 22), "0x363d3d373d3d3d363d73", "the gauge should be an EIP-1167 clone");
+    await hre.network.provider.send("hardhat_setCode", [gaugeAddress, withdrawBurnsGasCode("0x" + gaugeCode.slice(22, 62))]);
+    try {
+      return await fn();
+    } finally {
+      await hre.network.provider.send("hardhat_setCode", [gaugeAddress, gaugeCode]);
+    }
+  }
+
   // runs `fn` while, in each transaction, the first gauge claim, deposit or withdraw works and every later one fails with
-  // 0xdeadbeef (laterSettleRevertsCode)
-  async function withGaugeFailingAfterClaim(fn) {
+  // 0xdeadbeef, or as the code `failure` does (laterSettleRevertsCode)
+  async function withGaugeFailingAfterClaim(fn, failure = revertingCode) {
     await hre.network.provider.send("hardhat_setCode", [leafVoterCopy, await web3.eth.getCode(leafVoterAddress)]);
     try {
-      return await withLeafVoterCode(laterSettleRevertsCode(leafVoterCopy), fn);
+      return await withLeafVoterCode(laterSettleRevertsCode(leafVoterCopy, failure), fn);
     } finally {
       await hre.network.provider.send("hardhat_setCode", [leafVoterCopy, "0x"]);
     }
@@ -1164,14 +1194,16 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       Utils.assertBNEq(await underlying.balanceOf(strategy.address), 0);
       assert.equal((await strategy.lastStakeBlock()).toString(), String(block));
 
-      // the same after an emergency exit, and with Aero switching on a window over the outsider's new 1 wei: the strategy
-      // waits for that window to claim, but then stakes at once, without stakeSpacing (10 windows after depositBlock) or
-      // minStakeInterval to wait for
-      await strategy.emergencyExit({ from: governance });
+      // the same after an emergency exit (through emergencyWithdraw, which Aero enables for it), and with Aero switching on
+      // a window over the outsider's new 1 wei: the strategy waits for that window to claim, but then stakes at once,
+      // without stakeSpacing (10 windows after depositBlock) or minStakeInterval to wait for
+      await gaugeFactory.setEmergencyWithdrawEnabled(true, { from: emergencyWithdrawAdmin });
       try {
+        await strategy.emergencyExit({ from: governance });
         Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
         assert.equal((await strategy.lastStakeBlock()).toString(), "0", "an emergency exit should reset lastStakeBlock");
       } finally {
+        await gaugeFactory.setEmergencyWithdrawEnabled(false, { from: emergencyWithdrawAdmin });
         await strategy.continueInvesting({ from: governance });
       }
       let grief = await outsiderDepositFor(1);
@@ -1284,11 +1316,15 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       assert.equal((await strategy.lastStakeBlock()).toString(), lastStake, "a partial withdrawal should keep lastStakeBlock");
 
       // each exit that empties the gauge resets it, and the hard work after it stakes everything at once: withdrawToVault
-      // (what user withdrawals call) for all of the strategy's LP, withdrawAllToVault, emergencyExit
+      // (what user withdrawals call) for all of the strategy's LP, withdrawAllToVault, emergencyExit (through
+      // emergencyWithdraw, which Aero enables for it)
       let exits = [
         ["withdrawToVault", async () => strategy.withdrawToVault(await strategy.investedUnderlyingBalance(), { from: governance })],
         ["withdrawAllToVault", async () => strategy.withdrawAllToVault({ from: governance, gasPrice: keeperGasPrice })],
-        ["emergencyExit", async () => strategy.emergencyExit({ from: governance })],
+        ["emergencyExit", async () => {
+          await gaugeFactory.setEmergencyWithdrawEnabled(true, { from: emergencyWithdrawAdmin });
+          await strategy.emergencyExit({ from: governance });
+        }],
       ];
       for (let [name, exit] of exits) {
         Utils.assertBNGt(await gauge.balanceOf(strategy.address), 0);
@@ -1297,6 +1333,9 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
           Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
           assert.equal((await strategy.lastStakeBlock()).toString(), "0", name + " should reset lastStakeBlock");
         } finally {
+          if (await gaugeFactory.emergencyWithdrawEnabled()) {
+            await gaugeFactory.setEmergencyWithdrawEnabled(false, { from: emergencyWithdrawAdmin });
+          }
           if (await strategy.pausedInvesting()) {
             await strategy.continueInvesting({ from: governance });
           }
@@ -1463,21 +1502,55 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       assert.equal((await strategy.lastStakeBlock()).toString(), "0");
     });
 
-    it("Can exit in an emergency inside the window", async function() {
+    it("Pauses in an emergency inside the window, and leaves straight through emergencyWithdraw once Aero has enabled it", async function() {
       // the vault invests again; nothing is staked, so the strategy claims (nothing) and stakes
       await doHardWork();
       assert.equal((await strategy.penaltyWindow()).inWindow, true, "should be inside the window");
-      Utils.assertBNGt(await gauge.balanceOf(strategy.address), 0);
+      let staked = new BigNumber(await gauge.balanceOf(strategy.address));
+      Utils.assertBNGt(staked, 0);
 
-      await strategy.emergencyExit({ from: governance });
       try {
+        // Aero has not enabled emergencyWithdraw (as at the fork block): the emergency exit still pauses investing, and
+        // reports the gauge's error without reverting; the stake stays
+        assert.equal(await gaugeFactory.emergencyWithdrawEnabled(), false);
+        let tx = await strategy.emergencyExit({ from: governance });
+        let exitFailures = await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber);
+        assert.equal(exitFailures.length, 1, "the exit should fail without reverting");
+        assert.equal(exitFailures[0].args.reason, emergencyWithdrawDisabledError, "the gauge's own error");
+        assert.equal((await gaugeEvents("Withdraw", tx.receipt.blockNumber)).length, 0, "should never call the gauge's withdraw");
         assert.equal(await strategy.pausedInvesting(), true, "investing should be paused");
-        Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
+        Utils.assertBNEq(await gauge.balanceOf(strategy.address), staked);
         // and every hard work reverts until governance resumes investing
         let message = await revertMessage(controller.doHardWork(vault.address, { from: governance, gasPrice: keeperGasPrice }),
           "hard work should revert while investing is paused");
         assert.include(message, "Action blocked as the strategy is in emergency state");
+
+        // once Aero enables it, an emergency exit leaves straight through emergencyWithdraw, still inside the window. It
+        // claims nothing, so there is no penalty to pay: the AERO the stake earned is forfeited instead
+        await gaugeFactory.setEmergencyWithdrawEnabled(true, { from: emergencyWithdrawAdmin });
+        assert.equal((await strategy.penaltyWindow()).inWindow, true, "should still be inside the window");
+        tx = await strategy.emergencyExit({ from: governance });
+        let exits = await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber);
+        assert.equal(exits.length, 1, "should leave through emergencyWithdraw");
+        Utils.assertBNEq(exits[0].args._amount.toString(), staked);
+        assert.equal((await gaugeEvents("Withdraw", tx.receipt.blockNumber)).length, 0, "should never call the gauge's withdraw");
+        assert.equal((await gaugeEvents("EarlyWithdrawPenalty", tx.receipt.blockNumber)).length, 0);
+        assert.equal((await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber)).length, 0);
+        assert.equal(await strategy.pausedInvesting(), true, "investing should stay paused");
+        Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
+        assert.equal((await strategy.lastStakeBlock()).toString(), "0");
+
+        // with nothing staked any more, another emergency exit only pauses: it does not call the gauge (whose
+        // emergencyWithdraw(0) would fail), and reports nothing
+        tx = await strategy.emergencyExit({ from: governance });
+        assert.equal((await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber)).length, 0);
+        assert.equal((await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber)).length, 0, "nothing to take out is no failure");
+        let toggled = await strategyEvents("ToggledEmergencyState", tx.receipt.blockNumber);
+        assert.equal(toggled.length, 1);
+        assert.equal(toggled[0].args.paused, true);
+        assert.equal(await strategy.pausedInvesting(), true);
       } finally {
+        await gaugeFactory.setEmergencyWithdrawEnabled(false, { from: emergencyWithdrawAdmin });
         await strategy.continueInvesting({ from: governance });
       }
     });
@@ -2318,6 +2391,116 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       assert.equal((await gaugeEvents("Deposit", block)).length, 1, "should stake again");
       Utils.assertBNEq(await underlying.balanceOf(strategy.address), 0);
     });
+
+    it("Re-raises only Aero's gas check error from the gauge withdraw after the claim: the whole hard work reverts on it, even with emergencyWithdraw enabled, and goes on after a failure without revert data", async function() {
+      // InsufficientGasForCall says the gauge needed more gas: more gas fixes it, so the hard work's exit never leaves the
+      // stake behind or forfeits its AERO through emergencyWithdraw for it, but reverts as a whole, and the keeper retries
+      // with more gas. Any other failure is reported, even one without revert data, and the hard work goes on
+      await mineBlocks(600);
+      await setEmissionCap(0);
+      try {
+        let staked = new BigNumber(await gauge.balanceOf(strategy.address));
+        Utils.assertBNGt(staked, 0);
+        let before = await gaugeCheckpoint();
+        let lastStake = (await strategy.lastStakeBlock()).toString();
+        await gaugeFactory.setEmergencyWithdrawEnabled(true, { from: emergencyWithdrawAdmin });
+        try {
+          await withGaugeFailingAfterClaim(async () => {
+            let message = await revertMessage(controller.doHardWork(vault.address, { from: governance, gasPrice: keeperGasPrice, gas: 8000000 }),
+              "the hard work should revert on Aero's gas check error");
+            assert.include(message, revertData(insufficientGasError), "the hard work should re-raise Aero's gas check error");
+          }, insufficientGasCode);
+        } finally {
+          await gaugeFactory.setEmergencyWithdrawEnabled(false, { from: emergencyWithdrawAdmin });
+        }
+        // nothing changed, the claim included
+        Utils.assertBNEq(await gauge.balanceOf(strategy.address), staked);
+        Utils.assertBNEq(await gauge.userRewardPerTokenPaid(strategy.address), before.paid);
+        Utils.assertBNEq(await gauge.rewards(strategy.address), before.rewards);
+        assert.equal((await strategy.lastStakeBlock()).toString(), lastStake);
+
+        // a gauge withdraw that fails without revert data is reported like any other: the hard work claims, keeps the stake
+        // (emergencyWithdraw disabled) and goes on
+        await withGaugeFailingAfterClaim(async () => {
+          let block = await doHardWork();
+          assert.equal((await gaugeEvents("EmissionsClaimed", block)).length, 1, "the claim should go through");
+          let failures = await strategyEvents("GaugeExitFailed", block);
+          assert.equal(failures.length, 1, "the exit should fail without reverting");
+          assert.include([null, "0x"], failures[0].args.reason, "the gauge's own (empty) revert data");
+          assert.equal((await strategyEvents("UnstakedFromGauge", block)).length, 0);
+          Utils.assertBNEq(await gauge.balanceOf(strategy.address), staked);
+          assert.equal((await strategy.lastStakeBlock()).toString(), lastStake);
+        }, emptyRevertCode);
+      } finally {
+        await setEmissionCap(cap);
+      }
+    });
+
+    it("Leaves a switched-off gauge through emergencyWithdraw when its withdraw burns all the gas it gets after the claim: the exit keeps 200,000 gas back for that", async function() {
+      await mineBlocks(600);
+      await setEmissionCap(0);
+      try {
+        let staked = new BigNumber(await gauge.balanceOf(strategy.address));
+        Utils.assertBNGt(staked, 0);
+        // the least keeper gas, simulated with the gauge working: the exit's floor (gaugeTapeGasLimit + 1,200,000 gas left)
+        // sets it. The withdraw gets all the gas left at the exit but 200,000: at this keeper gas, about the floor
+        let least = await leastGas({ from: governance, to: controller.address, gasPrice: keeperGasPrice,
+          data: controller.contract.methods.doHardWork(vault.address).encodeABI() }, 1000000, 8000000);
+        console.log("least keeper gas for the hard work that leaves the switched-off gauge: ", least, " exit floor: ", await exitGasFloor());
+        await gaugeFactory.setEmergencyWithdrawEnabled(true, { from: emergencyWithdrawAdmin });
+        try {
+          // the gauge's withdraw burns all the gas it was given (it hits INVALID): only the 200,000 kept back pay for the
+          // fallback to emergencyWithdraw, as the 1/64 of what the withdraw got that comes back would not. With a 200,000
+          // margin over that least gas, as in the floor test above (a block later the hard work claims a little more), the
+          // hard work claims and leaves
+          await withGaugeWithdrawBurningGas(async () => {
+            let tx = await controller.doHardWork(vault.address, { from: governance, gasPrice: keeperGasPrice, gas: least + 200000 });
+            let block = tx.receipt.blockNumber;
+            assert.equal((await gaugeEvents("EmissionsClaimed", block)).length, 1, "the claim should go through");
+            assert.equal((await gaugeEvents("Withdraw", block)).length, 0);
+            let exits = await gaugeEvents("EmergencyWithdraw", block);
+            assert.equal(exits.length, 1, "should fall back to emergencyWithdraw");
+            Utils.assertBNEq(exits[0].args._amount.toString(), staked);
+            assert.equal((await strategyEvents("UnstakedFromGauge", block)).length, 1);
+            assert.equal((await strategyEvents("GaugeExitFailed", block)).length, 0);
+            Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
+            assert.equal((await strategy.lastStakeBlock()).toString(), "0");
+          });
+        } finally {
+          await gaugeFactory.setEmergencyWithdrawEnabled(false, { from: emergencyWithdrawAdmin });
+        }
+      } finally {
+        await setEmissionCap(cap);
+      }
+
+      let block = await doHardWork();
+      assert.equal((await gaugeEvents("Deposit", block)).length, 1, "should stake again");
+    });
+
+    it("Leaves a switched-off gauge through its normal withdraw even while Aero has enabled emergencyWithdraw: that is only the hard work's fallback", async function() {
+      await mineBlocks(600);
+      await setEmissionCap(0);
+      await gaugeFactory.setEmergencyWithdrawEnabled(true, { from: emergencyWithdrawAdmin });
+      try {
+        let staked = new BigNumber(await gauge.balanceOf(strategy.address));
+        Utils.assertBNGt(staked, 0);
+        let block = await doHardWork();
+        assert.equal((await gaugeEvents("EmissionsClaimed", block)).length, 1, "should claim");
+        let withdrawn = await gaugeEvents("Withdraw", block);
+        assert.equal(withdrawn.length, 1, "should leave through the normal withdraw");
+        Utils.assertBNEq(withdrawn[0].args._amount.toString(), staked);
+        assert.equal((await gaugeEvents("EmergencyWithdraw", block)).length, 0, "emergencyWithdraw is only a fallback");
+        assert.equal((await strategyEvents("UnstakedFromGauge", block)).length, 1);
+        assert.equal((await strategyEvents("GaugeExitFailed", block)).length, 0);
+        Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
+      } finally {
+        await gaugeFactory.setEmergencyWithdrawEnabled(false, { from: emergencyWithdrawAdmin });
+        await setEmissionCap(cap);
+      }
+
+      let block = await doHardWork();
+      assert.equal((await gaugeEvents("Deposit", block)).length, 1, "should stake again");
+    });
   });
 
   describe("Kept unstaked by governance (no window)", function() {
@@ -2673,7 +2856,7 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       Utils.assertBNEq(await underlying.balanceOf(strategy.address), 0);
     });
 
-    it("Keeps the stake while claims fail (minting paused, as in a shutdown), leaves through emergencyExit with the AERO deferred, then stakes nothing and still compounds pool fees", async function() {
+    it("Keeps the stake while claims fail (minting paused, as in a shutdown), leaves through the vault's rebalance with the AERO deferred, then stakes nothing and still compounds pool fees", async function() {
       await mineBlocks(600); // AERO to claim
       let staked = new BigNumber(await gauge.balanceOf(strategy.address));
       Utils.assertBNGt(staked, 0);
@@ -2695,9 +2878,11 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
           Utils.assertBNEq(await gauge.balanceOf(strategy.address), staked);
           assert.equal((await strategy.lastStakeBlock()).toString(), lastStake);
 
-          // governance's emergency exit takes the stake out through the gauge's normal withdraw, which defers the AERO the
-          // stake earned (minting is paused) instead of forfeiting it
-          let tx = await strategy.emergencyExit({ from: governance });
+          // the vault's rebalance takes the stake out through the gauge's normal withdraw (withdrawAllToVault), which defers
+          // the AERO the stake earned (minting is paused) instead of forfeiting it, as an emergency exit's emergencyWithdraw
+          // would, and invests all the LP in the strategy again, unstaked
+          let total = new BigNumber(await vault.underlyingBalanceWithInvestment());
+          let tx = await vault.rebalance({ from: governance, gasPrice: keeperGasPrice });
           block = tx.receipt.blockNumber;
           let withdrawn = await gaugeEvents("Withdraw", block);
           assert.equal(withdrawn.length, 1, "should leave through the normal withdraw");
@@ -2709,14 +2894,15 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
           assert.equal((await gaugeEvents("EmergencyWithdraw", block)).length, 0);
           assert.equal((await gaugeEvents("EarlyWithdrawPenalty", block)).length, 0);
           assert.equal((await forfeited(block)).length, 0, "nothing should be forfeited");
-          assert.equal((await strategyEvents("GaugeExitFailed", block)).length, 0);
-          assert.equal(await strategy.pausedInvesting(), true);
+          assert.equal((await gaugeEvents("Deposit", block)).length, 0, "a rebalance runs no hard work, so it never stakes");
+          assert.equal(await strategy.pausedInvesting(), false, "a rebalance pauses nothing");
           Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
           assert.equal((await strategy.lastStakeBlock()).toString(), "0");
+          Utils.assertBNEq(await vault.underlyingBalanceInVault(), 0);
+          Utils.assertBNGte(await underlying.balanceOf(strategy.address), total);
 
-          // investing resumed, the hard works stake nothing, and still compound the pool fees the idle LP earns, while the
-          // claim of the deferred AERO keeps failing
-          await strategy.continueInvesting({ from: governance });
+          // the hard works stake nothing, and still compound the pool fees the idle LP earns, while the claim of the deferred
+          // AERO keeps failing
           for (let i = 0; i < 2; i++) {
             block = await compoundFeesUnstaked(await swapThroughPool());
             assert.equal((await strategyEvents("ClaimFailed", block)).length, 1, "the deferred AERO cannot be claimed yet");
@@ -4106,19 +4292,19 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       await assertNoWindow();
     });
 
-    it("Falls back to emergencyWithdraw only in an emergency exit, when the gauge withdraw is broken and Aero enabled it", async function() {
+    it("Leaves through emergencyWithdraw only in an emergency exit, once Aero enabled it, when the gauge withdraw is broken", async function() {
       // every gauge withdraw reverts while Aero's LeafVoter is broken: every call to it reverts with 0xdeadbeef
       let stakedBefore = new BigNumber(await gauge.balanceOf(strategy.address));
       Utils.assertBNGt(stakedBefore, 0);
       let shares = new BigNumber(await vault.balanceOf(farmer1)).div(4).integerValue(BigNumber.ROUND_DOWN);
       try {
         await withLeafVoterCode(revertingCode, async () => {
-          // emergencyWithdraw disabled: emergencyExit still pauses without reverting, and reports the gauge's error; a
-          // user withdrawal reaching the gauge reverts with it
+          // emergencyWithdraw disabled: emergencyExit, which goes straight to it, still pauses without reverting, and reports
+          // emergencyWithdraw's error; a user withdrawal reaching the gauge reverts with the gauge withdraw's error
           let tx = await strategy.emergencyExit({ from: governance });
           let exitFailures = await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber);
           assert.equal(exitFailures.length, 1);
-          assert.equal(exitFailures[0].args.reason, "0xdeadbeef", "the gauge's own revert data");
+          assert.equal(exitFailures[0].args.reason, emergencyWithdrawDisabledError, "emergencyWithdraw's own error");
           assert.equal(await strategy.pausedInvesting(), true, "investing should be paused");
           Utils.assertBNEq(await gauge.balanceOf(strategy.address), stakedBefore);
           await strategy.continueInvesting({ from: governance });
@@ -4132,10 +4318,10 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
           assert.include(message, revertData("0xdeadbeef"), "the withdrawal should revert with the gauge's own error");
           Utils.assertBNEq(await gauge.balanceOf(strategy.address), stakedBefore);
 
-          // ... through emergencyExit, which falls back to it
+          // ... through emergencyExit, which leaves through it without calling the broken withdraw
           tx = await strategy.emergencyExit({ from: governance });
           let exits = await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber);
-          assert.equal(exits.length, 1, "emergencyExit should fall back to emergencyWithdraw");
+          assert.equal(exits.length, 1, "emergencyExit should leave through emergencyWithdraw");
           Utils.assertBNEq(exits[0].args._amount.toString(), stakedBefore);
           assert.equal((await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber)).length, 0);
           assert.equal(await strategy.pausedInvesting(), true, "investing should be paused");
@@ -4158,48 +4344,60 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       }
     });
 
-    it("Never mistakes a gas failure for an Aero failure", async function() {
+    it("Never mistakes a gas failure for an Aero failure, and never lets Aero's gas check block an emergency exit", async function() {
       await doHardWork(); // stake again
       let stakedBefore = new BigNumber(await gauge.balanceOf(strategy.address));
       Utils.assertBNGt(stakedBefore, 0);
 
       // emergencyWithdraw is available, but every gauge call now fails Aero's gas check (InsufficientGasForCall),
-      // exactly like a call sent with too little gas: that must be re-raised, never routed to emergencyWithdraw
+      // exactly like a call sent with too little gas: users must get it, never be routed to emergencyWithdraw
       let gaugeTape = await gaugeFactory.gaugeTape();
       let gaugeTapeGasLimit = await gaugeFactory.gaugeTapeGasLimit();
       assert.notEqual(gaugeTape, zeroAddress, "the gas check only runs with a gauge tape");
+      let shares = new BigNumber(await vault.balanceOf(farmer1)).div(4).integerValue(BigNumber.ROUND_DOWN);
+      await gaugeFactory.setEmergencyWithdrawEnabled(true, { from: emergencyWithdrawAdmin });
       try {
-        await gaugeFactory.setEmergencyWithdrawEnabled(true, { from: emergencyWithdrawAdmin });
-        await gaugeFactory.setGaugeTape(gaugeTape, "4000000000", { from: penaltyAdmin });
+        try {
+          await gaugeFactory.setGaugeTape(gaugeTape, "4000000000", { from: penaltyAdmin });
 
-        // user exits call the gauge with no gas floor of their own: they revert with the gauge's InsufficientGasForCall
-        let insufficientGas = revertData(insufficientGasError);
-        let shares = new BigNumber(await vault.balanceOf(farmer1)).div(4).integerValue(BigNumber.ROUND_DOWN);
-        let message = await revertMessage(vault.withdraw(shares.toFixed(), { from: farmer1 }),
-          "withdrawal should revert, not fall back to emergencyWithdraw");
-        assert.include(message, insufficientGas, "the withdrawal should revert with Aero's gas check error");
-        message = await revertMessage(vault.withdrawAll({ from: governance, gasPrice: keeperGasPrice }),
-          "withdrawAll should revert, not fall back to emergencyWithdraw");
-        assert.include(message, insufficientGas, "withdrawAll should revert with Aero's gas check error");
-        // the emergency exit's floor (gaugeTapeGasLimit + 1,200,000 gas left) is out of reach: it reverts before the gauge
-        message = await revertMessage(strategy.emergencyExit({ from: governance }), "emergencyExit should revert, not silently keep the stake");
-        assert.include(message, "Not enough gas for the gauge", "emergencyExit should revert before calling the gauge");
-        assert.equal(await strategy.pausedInvesting(), false);
-        Utils.assertBNEq(await gauge.balanceOf(strategy.address), stakedBefore);
+          // user exits call the gauge with no gas floor of their own: they revert with the gauge's InsufficientGasForCall
+          let insufficientGas = revertData(insufficientGasError);
+          let message = await revertMessage(vault.withdraw(shares.toFixed(), { from: farmer1 }),
+            "withdrawal should revert, not fall back to emergencyWithdraw");
+          assert.include(message, insufficientGas, "the withdrawal should revert with Aero's gas check error");
+          message = await revertMessage(vault.withdrawAll({ from: governance, gasPrice: keeperGasPrice }),
+            "withdrawAll should revert, not fall back to emergencyWithdraw");
+          assert.include(message, insufficientGas, "withdrawAll should revert with Aero's gas check error");
+          Utils.assertBNEq(await gauge.balanceOf(strategy.address), stakedBefore);
 
-        // with the gas limit restored, the same withdrawal uses the normal withdraw although emergencyWithdraw is enabled
-        await gaugeFactory.setGaugeTape(gaugeTape, gaugeTapeGasLimit, { from: penaltyAdmin });
+          // the emergency exit goes straight to emergencyWithdraw, which runs no gas check of Aero's: although every other
+          // gauge call fails that check, it pauses investing and takes the whole stake out
+          let tx = await strategy.emergencyExit({ from: governance });
+          let exits = await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber);
+          assert.equal(exits.length, 1, "should leave through emergencyWithdraw");
+          Utils.assertBNEq(exits[0].args._amount.toString(), stakedBefore);
+          assert.equal((await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber)).length, 0);
+          assert.equal(await strategy.pausedInvesting(), true, "investing should be paused");
+          Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
+          assert.equal((await strategy.lastStakeBlock()).toString(), "0");
+        } finally {
+          // restore Aero's gas limit and investing
+          await gaugeFactory.setGaugeTape(gaugeTape, gaugeTapeGasLimit, { from: penaltyAdmin });
+          if (await strategy.pausedInvesting()) {
+            await strategy.continueInvesting({ from: governance });
+          }
+        }
+
+        // with the gas limit restored and the LP staked again, the same withdrawal uses the normal withdraw although
+        // emergencyWithdraw is still enabled
+        let block = await doHardWork();
+        assert.equal((await gaugeEvents("Deposit", block)).length, 1, "should stake again");
         assert.equal(await gaugeFactory.emergencyWithdrawEnabled(), true);
         let tx = await vault.withdraw(shares.toFixed(), { from: farmer1 });
         assert.equal((await gaugeEvents("Withdraw", tx.receipt.blockNumber)).length, 1);
-        assert.equal((await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber)).length, 0, "emergencyWithdraw is only a fallback");
+        assert.equal((await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber)).length, 0, "emergencyWithdraw is not for users");
       } finally {
-        // restore Aero (and investing, had emergencyExit gone through)
-        await gaugeFactory.setGaugeTape(gaugeTape, gaugeTapeGasLimit, { from: penaltyAdmin });
         await gaugeFactory.setEmergencyWithdrawEnabled(false, { from: emergencyWithdrawAdmin });
-        if (await strategy.pausedInvesting()) {
-          await strategy.continueInvesting({ from: governance });
-        }
       }
     });
 
@@ -4567,11 +4765,11 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       Utils.assertBNEq(await underlying.balanceOf(strategy.address), 0);
     });
 
-    it("Reports emergencyWithdraw's own error when that fails too in an emergency exit, and still pauses; users get the gauge withdraw's error", async function() {
+    it("Reports emergencyWithdraw's own error when that fails in an emergency exit, and still pauses; users get the gauge withdraw's error", async function() {
       let stakedBefore = new BigNumber(await gauge.balanceOf(strategy.address));
       Utils.assertBNGt(stakedBefore, 0);
       // emergencyWithdraw does no emission accounting (V2Gauge.emergencyWithdraw), so it can only fail at the LP transfer:
-      // here the gauge has lost its LP (moved away by impersonating the gauge), while withdraw fails first, on the LeafVoter
+      // here the gauge has lost its LP (moved away by impersonating the gauge), and its withdraw fails too, on the LeafVoter
       let gaugeLP = new BigNumber(await underlying.balanceOf(gaugeAddress));
       let gaugeEth = await web3.eth.getBalance(gaugeAddress);
       let lpHolder = accounts[8];
@@ -4593,8 +4791,8 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
         let message = await revertMessage(vault.withdraw(shares.toFixed(), { from: farmer1 }), "withdrawal should revert while the gauge is broken");
         assert.include(message, revertData("0xdeadbeef"), "the withdrawal should revert with the gauge withdraw's own error");
 
-        // an emergency exit falls back, still pauses investing, and reports emergencyWithdraw's error; the stake stays in
-        // the gauge's books
+        // an emergency exit goes straight to emergencyWithdraw, still pauses investing, and reports emergencyWithdraw's
+        // error; the stake stays in the gauge's books
         let tx = await strategy.emergencyExit({ from: governance });
         let exitFailures = await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber);
         assert.equal(exitFailures.length, 1);
@@ -4618,9 +4816,10 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       Utils.assertBNEq(await underlying.balanceOf(gaugeAddress), gaugeLP);
     });
 
-    it("Treats a gauge failure without revert data like any other: users get it, an emergency exit reports it or falls back to emergencyWithdraw", async function() {
-      // only Aero's own gas check error (InsufficientGasForCall) is re-raised as a gas failure: empty revert data is not.
-      // Here every call to the LeafVoter reverts with no data, without burning its gas
+    it("Treats a gauge failure without revert data like any other: users get it, while an emergency exit leaves through emergencyWithdraw", async function() {
+      // user exits revert with the gauge's own (empty) revert data, while an emergency exit never reaches the LeafVoter (the
+      // hard work's exit reporting empty revert data is tested with the switched-off gauge). Here every call to the
+      // LeafVoter reverts with no data, without burning its gas
       let stakedBefore = new BigNumber(await gauge.balanceOf(strategy.address));
       Utils.assertBNGt(stakedBefore, 0);
       let shares = new BigNumber(await vault.balanceOf(farmer1)).div(4).integerValue(BigNumber.ROUND_DOWN);
@@ -4636,23 +4835,15 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
             Utils.assertBNEq(await gauge.balanceOf(strategy.address), stakedBefore);
           }
 
-          // emergencyWithdraw disabled: the emergency exit reports the failure, with no data, and still pauses
-          await gaugeFactory.setEmergencyWithdrawEnabled(false, { from: emergencyWithdrawAdmin });
+          // the emergency exit never calls the gauge's withdraw, and emergencyWithdraw (enabled) does not settle with the
+          // LeafVoter: it leaves, and pauses
+          assert.equal(await gaugeFactory.emergencyWithdrawEnabled(), true);
           let tx = await strategy.emergencyExit({ from: governance });
-          let exitFailures = await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber);
-          assert.equal(exitFailures.length, 1, "the exit should fail without reverting");
-          assert.include([null, "0x"], exitFailures[0].args.reason, "the gauge's own (empty) revert data");
-          assert.equal(await strategy.pausedInvesting(), true);
-          Utils.assertBNEq(await gauge.balanceOf(strategy.address), stakedBefore);
-          await strategy.continueInvesting({ from: governance });
-
-          // enabled: it falls back to emergencyWithdraw
-          await gaugeFactory.setEmergencyWithdrawEnabled(true, { from: emergencyWithdrawAdmin });
-          tx = await strategy.emergencyExit({ from: governance });
           let exits = await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber);
-          assert.equal(exits.length, 1, "should fall back to emergencyWithdraw");
+          assert.equal(exits.length, 1, "should leave through emergencyWithdraw");
           Utils.assertBNEq(exits[0].args._amount.toString(), stakedBefore);
           assert.equal((await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber)).length, 0);
+          assert.equal(await strategy.pausedInvesting(), true);
           Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
         });
       } finally {
@@ -4667,10 +4858,63 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       assert.equal((await gaugeEvents("Deposit", block)).length, 1, "should stake again");
     });
 
-    it("Pays a user withdrawal from the gauge with far less gas than an emergency exit needs: user exits have no gas floor", async function() {
-      // only the best-effort exits (emergencyExit, and the hard work's exit from a gauge Aero switched off or while
-      // keepUnstaked is on) need gaugeTapeGasLimit + 1,200,000 gas left before calling the gauge; a user withdrawal calls
-      // its withdraw directly, which needs a few hundred thousand
+    it("Still pauses in an emergency exit when every call to the gauge fails, its views included, even when the gauge answers with nothing, and reports the failure", async function() {
+      // nothing in an emergency exit may undo its pause: here the gauge's own code is replaced, so even its balanceOf fails
+      // and the strategy cannot learn its stake. First every call reverts with no data; then every call succeeds but returns
+      // nothing, an answer that cannot be decoded (a try/catch would revert on decoding it: the strategy reads it with a
+      // low-level call)
+      let stakedBefore = new BigNumber(await gauge.balanceOf(strategy.address));
+      Utils.assertBNGt(stakedBefore, 0);
+      let lastStake = (await strategy.lastStakeBlock()).toString();
+      assert.notEqual(lastStake, "0");
+      let gaugeCode = await web3.eth.getCode(gaugeAddress);
+      await gaugeFactory.setEmergencyWithdrawEnabled(true, { from: emergencyWithdrawAdmin });
+      try {
+        for (let [behavior, code] of [["reverting with no data", emptyRevertCode], ["answering with nothing (STOP)", "0x00"]]) {
+          await hre.network.provider.send("hardhat_setCode", [gaugeAddress, code]);
+          try {
+            let tx = await strategy.emergencyExit({ from: governance });
+            let exitFailures = await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber);
+            assert.equal(exitFailures.length, 1, "the exit should fail without reverting, with a gauge " + behavior);
+            assert.include([null, "0x"], exitFailures[0].args.reason, "the gauge's own (empty) answer");
+            let toggled = await strategyEvents("ToggledEmergencyState", tx.receipt.blockNumber);
+            assert.equal(toggled.length, 1);
+            assert.equal(toggled[0].args.paused, true);
+            assert.equal(await strategy.pausedInvesting(), true, "investing should be paused, with a gauge " + behavior);
+            // and a hard work governance runs reverts on the pause, before reaching the gauge (the keeper's, through the
+            // vault, reverts earlier, as the vault values the strategy through the gauge)
+            let message = await revertMessage(strategy.doHardWork({ from: governance }), "hard work should revert while investing is paused");
+            assert.include(message, "Action blocked as the strategy is in emergency state");
+          } finally {
+            await hre.network.provider.send("hardhat_setCode", [gaugeAddress, gaugeCode]);
+          }
+          await strategy.continueInvesting({ from: governance });
+        }
+        // the gauge's code back, the stake is still in its books, and an emergency exit takes it out
+        Utils.assertBNEq(await gauge.balanceOf(strategy.address), stakedBefore);
+        assert.equal((await strategy.lastStakeBlock()).toString(), lastStake, "the stake is still there");
+        let tx = await strategy.emergencyExit({ from: governance });
+        let exits = await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber);
+        assert.equal(exits.length, 1, "should leave through emergencyWithdraw");
+        Utils.assertBNEq(exits[0].args._amount.toString(), stakedBefore);
+        assert.equal(await strategy.pausedInvesting(), true);
+        Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
+        assert.equal((await strategy.lastStakeBlock()).toString(), "0");
+      } finally {
+        await gaugeFactory.setEmergencyWithdrawEnabled(false, { from: emergencyWithdrawAdmin });
+        if (await strategy.pausedInvesting()) {
+          await strategy.continueInvesting({ from: governance });
+        }
+      }
+
+      let block = await doHardWork();
+      assert.equal((await gaugeEvents("Deposit", block)).length, 1, "should stake again");
+    });
+
+    it("Pays a user withdrawal from the gauge with far less gas than the hard work's exit needs: user exits have no gas floor", async function() {
+      // only the hard work's best-effort exit (from a gauge Aero switched off or while keepUnstaked is on) needs
+      // gaugeTapeGasLimit + 1,200,000 gas left before calling the gauge; a user withdrawal calls its withdraw directly,
+      // which needs a few hundred thousand
       Utils.assertBNEq(await unstakedLP(), 0); // everything staked: the withdrawal reaches the gauge
       let floor = await exitGasFloor();
       assert.isBelow(900000, floor);
@@ -4686,32 +4930,54 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       assert.equal((await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber)).length, 0);
     });
 
-    it("Refuses an emergency exit with too little gas left for the gauge, and just above that leaves through the normal withdraw", async function() {
+    it("Refuses an emergency exit only when sent with too little gas for emergencyWithdraw, a constant floor far below the hard work's: every emergency exit that goes through pauses and takes the stake out", async function() {
       let staked = new BigNumber(await gauge.balanceOf(strategy.address));
       Utils.assertBNGt(staked, 0);
       let floor = await exitGasFloor();
       await gaugeFactory.setEmergencyWithdrawEnabled(true, { from: emergencyWithdrawAdmin });
       try {
-        // the floor counts the gas left when the exit starts: a transaction with only that much gas has less by then
-        let message = await revertMessage(strategy.emergencyExit({ from: governance, gas: floor }), "emergencyExit should revert below the floor");
+        // emergencyExit needs EMERGENCY_EXIT_GAS (300,000) left when it calls emergencyWithdraw, which runs no gas check of
+        // Aero's: a constant, which no setting of Aero's can raise, and far below the hard work's exit floor
+        let call = { from: governance, to: strategy.address, data: strategy.contract.methods.emergencyExit().encodeABI() };
+        let least = await leastGas(call, 21000, floor);
+        console.log("least gas for an emergency exit: ", least, " (the hard work's exit floor: ", floor, ")");
+        assert.isBelow(least, floor / 2, "an emergency exit should need far less gas than the hard work's exit");
+
+        // below that gas the transaction reverts as a whole before calling the gauge, so that a gas estimate, which only
+        // tells a revert from a success, always covers the exit itself: nothing changes, the pause included
+        let message = await revertMessage(strategy.emergencyExit({ from: governance, gas: least - 1000 }), "emergencyExit should revert below its floor");
         assert.include(message, "Not enough gas for the gauge");
         assert.equal(await strategy.pausedInvesting(), false);
         Utils.assertBNEq(await gauge.balanceOf(strategy.address), staked);
 
-        // the least gas that gets through lands just above the floor: the gauge's withdraw then gets all but the 200,000 kept
-        // back, plenty for it, so the exit leaves through it, although emergencyWithdraw is enabled
-        let least = await leastGas({ from: governance, to: strategy.address, data: strategy.contract.methods.emergencyExit().encodeABI() },
-          floor, floor + 1000000);
-        console.log("least gas for emergencyExit: ", least, " exit floor: ", floor);
-        assert.isBelow(least, floor + 150000, "the least gas should be set by the floor");
+        // from that gas up, every limit pauses investing and takes the whole stake out: none pauses without leaving the
+        // gauge, and none reverts after emergencyWithdraw fit (each is tried on a snapshot of the state)
+        for (let extra of [0, 2500, 5000, 7500, 10000, 15000, 20000, 40000, 80000, 160000]) {
+          let snapshot = await hre.network.provider.send("evm_snapshot", []);
+          try {
+            let tx = await strategy.emergencyExit({ from: governance, gas: least + extra });
+            let exits = await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber);
+            assert.equal(exits.length, 1, "should leave through emergencyWithdraw with " + (least + extra) + " gas");
+            Utils.assertBNEq(exits[0].args._amount.toString(), staked);
+            assert.equal((await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber)).length, 0);
+            assert.equal(await strategy.pausedInvesting(), true);
+            Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
+          } finally {
+            await hre.network.provider.send("evm_revert", [snapshot]);
+          }
+        }
+
+        // so with the least gas, the exit takes the whole stake out, straight through emergencyWithdraw
         let tx = await strategy.emergencyExit({ from: governance, gas: least });
-        let withdrawn = await gaugeEvents("Withdraw", tx.receipt.blockNumber);
-        assert.equal(withdrawn.length, 1, "should leave through the normal withdraw");
-        Utils.assertBNEq(withdrawn[0].args._amount.toString(), staked);
-        assert.equal((await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber)).length, 0, "emergencyWithdraw is only a fallback");
+        console.log("gas used by an emergency exit leaving through emergencyWithdraw: ", tx.receipt.gasUsed);
+        let exits = await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber);
+        assert.equal(exits.length, 1, "should leave through emergencyWithdraw");
+        Utils.assertBNEq(exits[0].args._amount.toString(), staked);
+        assert.equal((await gaugeEvents("Withdraw", tx.receipt.blockNumber)).length, 0, "should never call the gauge's withdraw");
         assert.equal((await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber)).length, 0);
         assert.equal(await strategy.pausedInvesting(), true);
         Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
+        assert.equal((await strategy.lastStakeBlock()).toString(), "0");
       } finally {
         await gaugeFactory.setEmergencyWithdrawEnabled(false, { from: emergencyWithdrawAdmin });
         if (await strategy.pausedInvesting()) {
@@ -4739,9 +5005,9 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
           assert.include(message, "Transaction reverted without a reason string");
           Utils.assertBNEq(await gauge.balanceOf(strategy.address), staked);
 
-          // an emergency exit with only 200,000 gas more than the floor still gets out: the withdraw burns all the gas it was
-          // given, but that was all but the 200,000 kept back for emergencyWithdraw
-          let tx = await strategy.emergencyExit({ from: governance, gas: floor + 200000 });
+          // an emergency exit never calls the gauge's withdraw, so nothing burns its gas: it leaves straight through
+          // emergencyWithdraw, which does not settle with the LeafVoter, with less gas than the hard work's exit floor
+          let tx = await strategy.emergencyExit({ from: governance, gas: floor - 200000 });
           let exits = await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber);
           assert.equal(exits.length, 1, "should leave through emergencyWithdraw");
           Utils.assertBNEq(exits[0].args._amount.toString(), staked);
@@ -4768,9 +5034,10 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       assert.equal((await gaugeEvents("Deposit", block)).length, 1, "should stake again");
     });
 
-    it("Re-raises Aero's gas check error from the gauge withdraw in an emergency exit, even with emergencyWithdraw enabled", async function() {
-      // InsufficientGasForCall says the gauge needed more gas: more gas fixes it, so it never justifies forfeiting the
-      // stake's AERO through emergencyWithdraw. It comes here from a LeafVoter that returns nothing else
+    it("Leaves through emergencyWithdraw in an emergency exit while the gauge withdraw fails Aero's gas check: it never calls that withdraw, so there is nothing to re-raise", async function() {
+      // InsufficientGasForCall from the gauge withdraw says the gauge needed more gas: user exits and the hard work re-raise
+      // it, since more gas fixes it. An emergency exit never calls that withdraw: it goes straight to emergencyWithdraw,
+      // which does not settle with the LeafVoter. The error comes here from a LeafVoter that returns nothing else
       let staked = new BigNumber(await gauge.balanceOf(strategy.address));
       Utils.assertBNGt(staked, 0);
       await gaugeFactory.setEmergencyWithdrawEnabled(true, { from: emergencyWithdrawAdmin });
@@ -4779,17 +5046,24 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
           // the gauge's withdraw passes the LeafVoter's revert data through
           let message = await revertMessage(gauge.withdraw.call(staked.toFixed(), { from: strategy.address }), "the gauge's withdraw should revert");
           assert.include(message, revertData(insufficientGasError));
-          message = await revertMessage(strategy.emergencyExit({ from: governance }), "emergencyExit should revert");
-          assert.include(message, revertData(insufficientGasError), "emergencyExit should re-raise Aero's gas check error");
+          let tx = await strategy.emergencyExit({ from: governance });
+          let exits = await gaugeEvents("EmergencyWithdraw", tx.receipt.blockNumber);
+          assert.equal(exits.length, 1, "should leave through emergencyWithdraw");
+          Utils.assertBNEq(exits[0].args._amount.toString(), staked);
+          assert.equal((await strategyEvents("GaugeExitFailed", tx.receipt.blockNumber)).length, 0);
         });
-        assert.equal(await strategy.pausedInvesting(), false);
-        Utils.assertBNEq(await gauge.balanceOf(strategy.address), staked);
+        assert.equal(await strategy.pausedInvesting(), true);
+        Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
+        assert.equal((await strategy.lastStakeBlock()).toString(), "0");
       } finally {
         await gaugeFactory.setEmergencyWithdrawEnabled(false, { from: emergencyWithdrawAdmin });
         if (await strategy.pausedInvesting()) {
           await strategy.continueInvesting({ from: governance });
         }
       }
+
+      let block = await doHardWork();
+      assert.equal((await gaugeEvents("Deposit", block)).length, 1, "should stake again");
     });
   });
 
@@ -6184,8 +6458,9 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
 
     it("Keeps feePaidReward through an emergency exit and continueInvesting, and takes the fee once with the next hard work", async function() {
       // governance's emergency exit (a likely reaction to a pool whose mint fails) between a failed compounding and the next
-      // hard work takes the whole stake out and pauses investing until continueInvesting: neither may touch the record, or
-      // the first hard work after them takes the fee on the recorded AERO again and its sale splits it again
+      // hard work pauses investing until continueInvesting (here with Aero's emergencyWithdraw disabled, as at the fork
+      // block, so the stake stays): neither may touch the record, or the first hard work after them takes the fee on the
+      // recorded AERO again and its sale splits it again
       assert.equal((await feePaidReward()).toFixed(), "0", "nothing should be recorded as fee-paid before the failed compounding");
       await mineBlocks(600); // AERO to claim and sell
       let recorded;
@@ -6198,30 +6473,30 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
         assert.equal(recorded.toFixed(), (await aeroToken.balanceOf(strategy.address)).toString(), "the AERO kept for the pool should be recorded as fee-paid");
       });
 
-      // the emergency exit takes the whole stake out through the gauge's normal withdraw, which pays out the AERO the stake
-      // earned since the claim (its fee not taken yet), and pauses investing; continueInvesting resumes it
+      // the emergency exit pauses investing and goes straight to emergencyWithdraw, which Aero has not enabled: it reports
+      // that, and the stake stays in the gauge with the AERO it earns; continueInvesting resumes investing
       await mineBlocks(600);
       let staked = new BigNumber(await gauge.balanceOf(strategy.address));
       Utils.assertBNGt(staked, 0);
       let aeroBefore = new BigNumber(await aeroToken.balanceOf(strategy.address));
       let aeroHeld, held, block;
       try {
+        assert.equal(await gaugeFactory.emergencyWithdrawEnabled(), false);
         let tx = await strategy.emergencyExit({ from: governance });
         let exit = tx.receipt.blockNumber;
-        let paid = (await gaugeEvents("EmissionsClaimed", exit)).reduce((total, claim) => total.plus(claim.args._rewardAmount.toString()), new BigNumber(0));
-        console.log("emergency exit after a failed compounding: LP ", staked.toFixed(), ", AERO the gauge paid out with it ", paid.toFixed(),
-          "; recorded as fee-paid ", recorded.toFixed(), " before, ", (await feePaidReward()).toFixed(), " after");
-        let withdrawn = await gaugeEvents("Withdraw", exit);
-        assert.equal(withdrawn.length, 1, "should take the whole stake out through the normal withdraw");
-        Utils.assertBNEq(withdrawn[0].args._amount.toString(), staked);
-        assert.equal((await gaugeEvents("EmergencyWithdraw", exit)).length, 0);
-        Utils.assertBNEq(await gauge.balanceOf(strategy.address), 0);
+        console.log("emergency exit after a failed compounding: LP staked ", staked.toFixed(), "; recorded as fee-paid ", recorded.toFixed(),
+          " before, ", (await feePaidReward()).toFixed(), " after");
+        let exitFailures = await strategyEvents("GaugeExitFailed", exit);
+        assert.equal(exitFailures.length, 1, "the exit should fail without reverting");
+        assert.equal(exitFailures[0].args.reason, emergencyWithdrawDisabledError, "emergencyWithdraw's own error");
+        assert.equal((await gaugeEvents("Withdraw", exit)).length, 0, "should never call the gauge's withdraw");
+        Utils.assertBNEq(await gauge.balanceOf(strategy.address), staked);
         assert.equal(await strategy.pausedInvesting(), true);
-        // nothing is sold or compounded in it, and the record stays
+        // nothing is claimed, sold or compounded in it, and the record stays
+        assert.equal((await gaugeEvents("EmissionsClaimed", exit)).length, 0, "an emergency exit should not claim");
         assert.equal((await strategyEvents(profitLogInReward, exit)).length, 0, "an emergency exit should not sell");
         assert.equal((await poolEvents("Mint", exit, strategy.address)).length, 0, "an emergency exit should not compound");
-        Utils.assertBNGt(paid, 0);
-        Utils.assertBNEq(await aeroToken.balanceOf(strategy.address), aeroBefore.plus(paid));
+        Utils.assertBNEq(await aeroToken.balanceOf(strategy.address), aeroBefore);
         assert.equal((await feePaidReward()).toFixed(), recorded.toFixed(), "an emergency exit should keep the record");
         await strategy.continueInvesting({ from: governance });
         assert.equal(await strategy.pausedInvesting(), false);
@@ -6230,15 +6505,14 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
         if (await strategy.pausedInvesting()) {
           await strategy.continueInvesting({ from: governance });
         }
-        // investing resumed and nothing staked: the next hard work stakes all the LP at once, also when a check above fails,
-        // so that the tests below find it staked
+        // investing resumed: the next hard work claims what the stake earned and stakes the LP it mints, also when a check
+        // above fails, so that the tests below find everything staked
         aeroHeld = new BigNumber(await aeroToken.balanceOf(strategy.address));
         held = await poolTokensHeld();
         block = await doHardWork();
       }
-      // it takes the fee once: on all the AERO it holds but the recorded AERO (the AERO the exit paid out), and on what it
-      // brings. Its sale splits what the fee left of that only, the recorded AERO goes into the pool unsold, and the record
-      // is cleared
+      // it takes the fee once: on all the AERO it holds but the recorded AERO, and on what it brings (its claim). Its sale
+      // splits what the fee left of that only, the recorded AERO goes into the pool unsold, and the record is cleared
       let brought = await newAero(block);
       let sale = await rewardSale(block);
       let aeroLeft = new BigNumber(await aeroToken.balanceOf(strategy.address));
@@ -6253,7 +6527,7 @@ describe("Base Mainnet AerodromeV2 Volatile AERO-USDC", function() {
       assert.equal(sale.sold.toFixed(), sale.usdcShare.toFixed(), "the sale should split only what the fee left of the AERO not recorded as fee-paid");
       assert.equal((await poolEvents("Mint", block, strategy.address)).length, 1, "should compound the AERO kept and the USDC");
       assert.equal((await feePaidReward()).toFixed(), "0", "a compounding that goes through should clear feePaidReward");
-      assert.equal((await gaugeEvents("Deposit", block)).length, 1, "should stake all the LP again");
+      assert.equal((await gaugeEvents("Deposit", block)).length, 1, "should stake the LP it minted");
       Utils.assertBNEq(await unstakedLP(), 0);
       // the recorded AERO goes into the pool: the AERO left below 1% of it, measured 0. A compounding that reserves the
       // fee-paid AERO after a sale (M30) keeps all of it out (6.5e18 wei)
