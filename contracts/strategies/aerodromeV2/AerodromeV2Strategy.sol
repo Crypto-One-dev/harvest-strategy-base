@@ -39,10 +39,9 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   /// @dev Gas kept back from a best-effort gauge withdraw, so the emergencyWithdraw fallback can still run when the
   /// withdraw burns all the gas it was given
   uint256 internal constant GAUGE_FALLBACK_GAS = 200_000;
-  /// @dev Gas emergencyExit must have left when it calls emergencyWithdraw, which uses under 100,000: a constant, unlike
-  /// the hard work's floor, so Aero's settings can never block it. With less, emergencyWithdraw could run out of gas
-  /// (the exit would then pause but keep the stake), or what the call leaves could not finish the exit
-  uint256 internal constant EMERGENCY_EXIT_GAS = 300_000;
+  /// @dev Gas emergencyExit keeps back from each of its gauge calls, so that whatever a call does with the rest, the
+  /// exit can still finish (record it, or report the failure) instead of running out of gas and undoing the pause
+  uint256 internal constant EXIT_FINISH_GAS = 50_000;
 
   // additional storage slots (on top of BaseUpgradeableStrategy ones) are defined here
   bytes32 internal constant _STAKE_SPACING_SLOT = 0xdb0c127b40d22d3cc92da10472a99818c8393b96aea0d59174d5e551aad38274;
@@ -443,34 +442,46 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
   }
 
   /**
-   * @notice Pauses investing, then takes the whole stake straight out through Aero's emergencyWithdraw, which runs no
-   * claim, no penalty and no gas check of Aero's: it forfeits what the stake earned since its last checkpoint (AERO the
-   * gauge already recorded for it, snapshotted at a deposit or deferred, stays claimable). Nothing in the exit can undo
-   * the pause: a gauge failure (Aero has not enabled emergencyWithdraw, or a broken gauge) is only reported
-   * (GaugeExitFailed) and leaves the stake in the gauge, for another emergencyExit or for withdrawAllToVault, which uses
-   * the gauge's normal withdraw. Only a transaction sent with too little gas fails as a whole: with a stake to take out,
-   * it needs EMERGENCY_EXIT_GAS left at the gauge call, so a gas estimate always covers the exit itself.
+   * @notice Pauses investing, then takes the whole stake out of the gauge in whatever way works: first Aero's
+   * emergencyWithdraw (no claim, no penalty, no gas check of Aero's; it forfeits what the stake earned since its last
+   * checkpoint, while AERO the gauge already recorded for it, snapshotted at a deposit or deferred, stays claimable),
+   * then, when that fails (Aero has not enabled it, for example), the gauge's normal withdraw (which claims, with the
+   * penalty inside a window). It never reverts: when no way works, or the stake cannot even be read, it only pauses and
+   * reports each failure (GaugeExitFailed), and the stake stays in the gauge for another emergencyExit. It checks no
+   * gas either, but the exit itself needs the gas of the way that works (the normal withdraw several hundred thousand
+   * on top of Aero's gaugeTapeGasLimit): an exit that ran out of gas reports a failure without revert data, and only
+   * pauses. So send it with a generous gas limit, not a bare estimate, which only looks for the pause to go through.
    */
   function emergencyExit() public onlyGov {
     _setPausedInvesting(true);
+    emit ToggledEmergencyState(true);
     address gauge = rewardPool();
     // A low-level call, so that not even a gauge answering with malformed data can revert the pause: try/catch does not
-    // catch a failure to decode what a call returned. 32 bytes back also prove the gauge has code for the call below
-    (bool ok, bytes memory data) = gauge.staticcall(abi.encodeCall(IERC20.balanceOf, (address(this))));
+    // catch a failure to decode what a call returned. 32 bytes back also prove the gauge has code for the calls below
+    (bool ok, bytes memory data) =
+      gauge.staticcall{gas: _exitCallGas()}(abi.encodeCall(IERC20.balanceOf, (address(this))));
     if (!ok || data.length < 32) {
       emit GaugeExitFailed(data);
-    } else {
-      uint256 staked = abi.decode(data, (uint256));
-      if (staked > 0) {
-        require(gasleft() >= EMERGENCY_EXIT_GAS, "Not enough gas for the gauge");
-        try IAeroV2Gauge(gauge).emergencyWithdraw(staked) {
-          setUint256(_LAST_STAKE_BLOCK_SLOT, 0); // nothing staked any more, so the next stake need not wait
-        } catch (bytes memory reason) {
-          emit GaugeExitFailed(reason);
-        }
+      return;
+    }
+    uint256 staked = abi.decode(data, (uint256));
+    if (staked == 0) {
+      return;
+    }
+    try IAeroV2Gauge(gauge).emergencyWithdraw{gas: _exitCallGas()}(staked) {} catch (bytes memory emergencyReason) {
+      try IAeroV2Gauge(gauge).withdraw{gas: _exitCallGas()}(staked) {} catch (bytes memory reason) {
+        emit GaugeExitFailed(emergencyReason);
+        emit GaugeExitFailed(reason);
+        return;
       }
     }
-    emit ToggledEmergencyState(true);
+    setUint256(_LAST_STAKE_BLOCK_SLOT, 0); // nothing staked any more, so the next stake need not wait
+  }
+
+  /// @dev Gas for one of emergencyExit's gauge calls: all but EXIT_FINISH_GAS (none when less is left)
+  function _exitCallGas() internal view returns (uint256) {
+    uint256 left = gasleft();
+    return left > EXIT_FINISH_GAS ? left - EXIT_FINISH_GAS : 0;
   }
 
   /**
@@ -486,8 +497,8 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
    * @param bestEffort False for user withdrawals, withdrawAll and gauge migration: any gauge failure reverts, so none
    * of them can leave a stake behind or be steered into emergencyWithdraw by its gas limit. True for the hard work
    * leaving the gauge right after a claim, when Aero has switched it off or governance keeps the LP unstaked
-   * (keepUnstaked): see _tryExitGauge. Governance's emergencyExit does not come through here: it goes straight to
-   * emergencyWithdraw.
+   * (keepUnstaked): see _tryExitGauge. Governance's emergencyExit does not come through here: it tries
+   * emergencyWithdraw first, then the gauge's withdraw, and never reverts.
    * @return exited False when a best-effort exit failed (GaugeExitFailed was emitted)
    */
   function _withdrawFromGauge(uint256 amount, bool bestEffort) internal returns (bool exited) {
@@ -727,10 +738,11 @@ abstract contract AerodromeV2Strategy is BaseUpgradeableStrategy {
    * of it at Aero's default rate); then the vault's rebalance takes the stake out through the gauge's normal withdraw
    * (withdrawAllToVault), which defers the AERO a failed mint cannot pay to a later claim, and invests the LP again,
    * which the hard works keep unstaked while compounding its pool fees. emergencyExit would forfeit that AERO instead
-   * (emergencyWithdraw). The strategy still reads the gauge (balanceOf, isPenaltyActive, gaugeFactory) whatever this is
-   * set to and staked or not, so a gauge whose views revert blocks the hard works, setGauge, withdrawAllToVault (the
-   * vault's withdrawAll, rebalance and setStrategy) and the vault's share price (so user deposits and withdrawals too),
-   * and leaves emergencyExit only its pause: only an upgrade of the strategy lifts that.
+   * whenever Aero has enabled emergencyWithdraw, which it tries first. The strategy still reads the gauge (balanceOf,
+   * isPenaltyActive, gaugeFactory) whatever this is set to and staked or not, so a gauge whose views revert blocks the
+   * hard works, setGauge, withdrawAllToVault (the vault's withdrawAll, rebalance and setStrategy) and the vault's share
+   * price (so user deposits and withdrawals too), and leaves emergencyExit only its pause: only an upgrade of the
+   * strategy lifts that.
    */
   function setKeepUnstaked(bool _keepUnstaked) external onlyGov {
     setBoolean(_KEEP_UNSTAKED_SLOT, _keepUnstaked);
